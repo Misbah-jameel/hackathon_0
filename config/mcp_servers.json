@@ -1,0 +1,36 @@
+{
+  "servers": [
+    {
+      "name": "file_ops",
+      "command": "python",
+      "args": ["actions/mcp_file_ops/server.py"],
+      "safety_level": "auto",
+      "allowed_paths": ["./vault/", "./data/"],
+      "tier": "bronze"
+    },
+    {
+      "name": "web_search",
+      "command": "python",
+      "args": ["actions/mcp_web/server.py"],
+      "safety_level": "auto",
+      "allowed_domains": ["google.com", "wikipedia.org", "github.com"],
+      "tier": "bronze"
+    },
+    {
+      "name": "email",
+      "command": "python",
+      "args": ["actions/mcp_email/server.py"],
+      "safety_level": "gated",
+      "requires_approval": true,
+      "tier": "silver"
+    },
+    {
+      "name": "calendar",
+      "command": "python",
+      "args": ["actions/mcp_calendar/server.py"],
+      "safety_level": "gated",
+      "requires_approval": true,
+      "tier": "silver"
+    }
+  ]
+}

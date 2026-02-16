@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Testing
+.pytest_cache/
+htmlcov/
+.coverage
+
+# Vault runtime data (keep structure, ignore runtime files)
+vault/inbox/*.md
+vault/tasks/*.md
+vault/decisions/*.md
+vault/approved/*.md
+vault/logs/*.md
+!vault/dashboard.md
+!vault/memory/*.md
+
+# Environment
+.env
+*.key
+
+# Obsidian
+.obsidian/

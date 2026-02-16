@@ -1,0 +1,38 @@
+# Global System Settings
+system:
+  name: "Jarvis"
+  operator_title: "Boss"
+  version: "1.0.0-bronze"
+  tier: bronze
+
+orchestrator:
+  poll_interval_seconds: 30
+  max_context_tokens: 50000
+  auto_task_creation: false
+
+vault:
+  path: "./vault"
+  dashboard: "dashboard.md"
+
+watchers:
+  clipboard:
+    enabled: true
+    interval_seconds: 5
+  file:
+    enabled: true
+    interval_seconds: 10
+    watch_paths:
+      - "./data"
+  email:
+    enabled: false  # Silver tier
+    interval_seconds: 60
+  calendar:
+    enabled: false  # Silver tier
+    interval_seconds: 300
+
+network:
+  allowed_domains:
+    - "google.com"
+    - "wikipedia.org"
+    - "github.com"
+    - "stackoverflow.com"

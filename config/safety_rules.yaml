@@ -1,0 +1,29 @@
+# Safety Rules — Approval Gate Definitions
+# Referenced by CONSTITUTION.md Section 4.3
+
+default_safety_level: gated
+
+auto_approved_actions:
+  - file_read
+  - file_search
+  - web_search
+  - summarize
+  - vault_write
+  - create_task
+  - update_task
+  - write_log
+
+gated_actions:
+  - send_email
+  - send_message
+  - create_calendar_event
+  - modify_external_file
+  - execute_script
+  - api_call_write
+
+blocked_actions:
+  - delete_external_file
+  - system_command
+  - install_package
+  - modify_constitution
+  - access_credentials
