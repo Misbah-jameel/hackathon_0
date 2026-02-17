@@ -29,6 +29,7 @@ from tools.vault_tools import (
     VaultState,
 )
 from providers import create_provider
+from mcp_client import MCPRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -159,6 +160,13 @@ TOOLS = [
 class Orchestrator:
     """Implements the SCAN -> THINK -> PLAN -> WRITE -> ACT loop."""
 
+    # Map decision action_types to MCP server + tool pairs
+    ACTION_MCP_MAP: dict[str, tuple[str, str]] = {
+        "send_email": ("email", "send_email"),
+        "create_calendar_event": ("calendar", "create_calendar_event"),
+        "list_calendar_events": ("calendar", "list_upcoming_events"),
+    }
+
     def __init__(self, vault_path: Path, config: dict, provider_name: str = "gemini"):
         self.vault_path = vault_path
         self.config = config
@@ -166,6 +174,10 @@ class Orchestrator:
         self.provider_name = provider_name
         self.system_prompt = self._load_system_prompt()
         self.safety_rules = self._load_safety_rules()
+        self.mcp_registry = MCPRegistry(
+            config_path=vault_path.parent / "config" / "mcp_servers.json",
+            project_root=vault_path.parent,
+        )
 
     # -- Setup helpers -------------------------------------------------------
 
@@ -284,6 +296,35 @@ class Orchestrator:
 
     # -- Approval execution --------------------------------------------------
 
+    def _extract_action_details(self, decision) -> dict:
+        """Extract action_details from a decision file's body.
+
+        Looks for key-value pairs under '## Proposed Action' section.
+        """
+        details: dict = {}
+        # Try frontmatter first
+        fm_details = decision.frontmatter.get("action_details")
+        if isinstance(fm_details, dict):
+            return fm_details
+
+        # Parse from body: lines like "- **key:** value"
+        import re
+        in_action_section = False
+        for line in decision.body.split("\n"):
+            if line.strip().startswith("## Proposed Action"):
+                in_action_section = True
+                continue
+            if in_action_section and line.strip().startswith("## "):
+                break
+            if in_action_section:
+                match = re.match(r"- \*\*(.+?):\*\*\s*(.+)", line.strip())
+                if match:
+                    key = match.group(1).strip().lower().replace(" ", "_")
+                    val = match.group(2).strip()
+                    if key != "type":
+                        details[key] = val
+        return details
+
     def _execute_approved_decisions(self, state: VaultState) -> list[str]:
         results: list[str] = []
         approved_ids = state.approved_decision_ids
@@ -304,11 +345,49 @@ class Orchestrator:
                 continue
 
             write_log_entry(self.vault_path, f"Executing approved {decision.id}: {action_type}")
-            update_frontmatter_status(
-                decision.path, "completed",
-                f"Executed after human approval. Action: {action_type}",
-            )
-            msg = f"{decision.id}: Executed ({action_type})"
+
+            # Check if this action has an MCP server mapping
+            mcp_mapping = self.ACTION_MCP_MAP.get(action_type)
+            if mcp_mapping:
+                server_name, tool_name = mcp_mapping
+                action_details = self._extract_action_details(decision)
+                write_log_entry(
+                    self.vault_path,
+                    f"Calling MCP server '{server_name}' tool '{tool_name}' "
+                    f"with args: {json.dumps(action_details, default=str)[:200]}",
+                )
+                mcp_result = self.mcp_registry.call(server_name, tool_name, action_details)
+
+                if "error" in mcp_result:
+                    write_log_entry(
+                        self.vault_path,
+                        f"MCP FAILED for {decision.id}: {mcp_result['error']}",
+                        level="error",
+                    )
+                    update_frontmatter_status(
+                        decision.path, "blocked",
+                        f"MCP execution failed: {mcp_result['error']}",
+                    )
+                    results.append(f"{decision.id}: MCP FAILED ({mcp_result['error']})")
+                    continue
+
+                write_log_entry(
+                    self.vault_path,
+                    f"MCP SUCCESS for {decision.id}: {json.dumps(mcp_result['result'], default=str)[:300]}",
+                )
+                update_frontmatter_status(
+                    decision.path, "completed",
+                    f"Executed via MCP server '{server_name}'. Result: {json.dumps(mcp_result['result'], default=str)[:200]}",
+                )
+                msg = f"{decision.id}: Executed via MCP ({action_type})"
+            else:
+                # Non-MCP actions (e.g. summarize, vault_write) — mark complete
+                update_frontmatter_status(
+                    decision.path, "completed",
+                    f"Executed after human approval. Action: {action_type}",
+                )
+                msg = f"{decision.id}: Executed ({action_type})"
+
             results.append(msg)
             write_log_entry(self.vault_path, msg)
 

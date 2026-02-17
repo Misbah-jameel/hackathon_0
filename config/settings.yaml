@@ -2,8 +2,8 @@
 system:
   name: "Jarvis"
   operator_title: "Boss"
-  version: "1.0.0-bronze"
-  tier: bronze
+  version: "1.1.0-silver"
+  tier: silver
 
 orchestrator:
   poll_interval_seconds: 30
@@ -24,10 +24,10 @@ watchers:
     watch_paths:
       - "./data"
   email:
-    enabled: false  # Silver tier
+    enabled: true
     interval_seconds: 60
   calendar:
-    enabled: false  # Silver tier
+    enabled: true
     interval_seconds: 300
 
 network:
