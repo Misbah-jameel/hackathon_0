@@ -3,6 +3,10 @@
 
 default_safety_level: gated
 
+# Jaccard similarity threshold for semantic duplicate detection.
+# Range: 0.0–1.0. Set to 1.0 to disable (only structural detection runs).
+semantic_duplicate_threshold: 0.6
+
 auto_approved_actions:
   - file_read
   - file_search

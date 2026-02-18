@@ -29,6 +29,17 @@ watchers:
   calendar:
     enabled: true
     interval_seconds: 300
+  whatsapp:
+    enabled: true
+    interval_seconds: 30
+    inbox_path: "./data/whatsapp_inbox"
+    keywords:
+      - "urgent"
+      - "invoice"
+      - "payment"
+      - "help"
+      - "asap"
+      - "emergency"
 
 network:
   allowed_domains:

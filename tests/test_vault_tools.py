@@ -14,6 +14,8 @@ from tools.vault_tools import (
     write_decision,
     write_log_entry,
     update_frontmatter_status,
+    append_memory,
+    search_memory,
     slugify,
     next_task_id,
     next_decision_id,
@@ -160,3 +162,103 @@ class TestReadVaultState:
         )
         state = read_vault_state(vault)
         assert "DEC-001" in state.approved_decision_ids
+
+
+class TestAppendMemory:
+    def test_appends_fact_with_source(self, vault):
+        result = append_memory(vault, "facts", "Weekly standup every Monday 9 AM", source="EVT-001")
+        assert "Saved to memory/facts" in result
+        content = (vault / "memory" / "facts.md").read_text(encoding="utf-8")
+        assert "Weekly standup every Monday 9 AM" in content
+        assert "*(source: EVT-001)*" in content
+
+    def test_appends_contact_without_source(self, vault):
+        result = append_memory(vault, "contacts", "Alice Chen (alice@example.com) — manager")
+        assert "Saved to memory/contacts" in result
+        content = (vault / "memory" / "contacts.md").read_text(encoding="utf-8")
+        assert "Alice Chen" in content
+        assert "*(source:" not in content
+
+    def test_appends_preference(self, vault):
+        append_memory(vault, "preferences", "Boss prefers short summaries")
+        content = (vault / "memory" / "preferences.md").read_text(encoding="utf-8")
+        assert "Boss prefers short summaries" in content
+        assert "memory-preferences" in content
+
+    def test_invalid_category_raises(self, vault):
+        with pytest.raises(ValueError, match="Invalid memory category"):
+            append_memory(vault, "secrets", "should fail")
+
+    def test_multiple_appends_preserved(self, vault):
+        append_memory(vault, "facts", "Fact one")
+        append_memory(vault, "facts", "Fact two")
+        append_memory(vault, "facts", "Fact three")
+        content = (vault / "memory" / "facts.md").read_text(encoding="utf-8")
+        assert "Fact one" in content
+        assert "Fact two" in content
+        assert "Fact three" in content
+
+
+class TestMemoryDuplicateDetection:
+    def test_duplicate_exact_match(self, vault):
+        append_memory(vault, "facts", "Weekly standup every Monday at 9 AM")
+        result = append_memory(vault, "facts", "Weekly standup every Monday at 9 AM")
+        assert "Already known" in result
+        content = (vault / "memory" / "facts.md").read_text(encoding="utf-8")
+        assert content.count("Weekly standup every Monday at 9 AM") == 1
+
+    def test_duplicate_case_insensitive(self, vault):
+        append_memory(vault, "facts", "Boss prefers short email summaries")
+        result = append_memory(vault, "facts", "boss prefers short email summaries")
+        assert "Already known" in result
+
+    def test_duplicate_with_different_source(self, vault):
+        append_memory(vault, "contacts", "Alice Chen (alice@example.com) — manager", source="EVT-001")
+        result = append_memory(vault, "contacts", "Alice Chen (alice@example.com) — manager", source="EVT-005")
+        assert "Already known" in result
+
+    def test_similar_but_different_preserved(self, vault):
+        append_memory(vault, "facts", "Weekly standup every Monday at 9 AM")
+        result = append_memory(vault, "facts", "Monthly review on the first Friday at 2 PM")
+        assert "Saved to memory/facts" in result
+        content = (vault / "memory" / "facts.md").read_text(encoding="utf-8")
+        assert "Weekly standup" in content
+        assert "Monthly review" in content
+
+    def test_short_content_bypasses_dedup(self, vault):
+        append_memory(vault, "facts", "Short note")
+        result = append_memory(vault, "facts", "Short note")
+        assert "Saved to memory/facts" in result
+
+
+class TestSearchMemory:
+    def test_finds_matching_entry(self, vault):
+        append_memory(vault, "contacts", "Alice Chen (alice@example.com) — manager")
+        append_memory(vault, "contacts", "Bob Smith (bob@corp.com) — engineer")
+        results = search_memory(vault, "contacts", "alice")
+        assert len(results) == 1
+        assert "Alice Chen" in results[0]
+
+    def test_case_insensitive(self, vault):
+        append_memory(vault, "facts", "Weekly standup every Monday at 9 AM")
+        results = search_memory(vault, "facts", "STANDUP")
+        assert len(results) == 1
+
+    def test_no_match_returns_empty(self, vault):
+        append_memory(vault, "facts", "Weekly standup every Monday at 9 AM")
+        results = search_memory(vault, "facts", "friday")
+        assert results == []
+
+    def test_respects_max_results(self, vault):
+        for i in range(10):
+            append_memory(vault, "facts", f"Fact number {i} about meetings")
+        results = search_memory(vault, "facts", "meetings", max_results=3)
+        assert len(results) == 3
+
+    def test_invalid_category_returns_empty(self, vault):
+        results = search_memory(vault, "invalid", "anything")
+        assert results == []
+
+    def test_missing_file_returns_empty(self, vault):
+        results = search_memory(vault, "contacts", "nobody")
+        assert results == []

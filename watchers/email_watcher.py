@@ -23,6 +23,11 @@ from base_watcher import BaseWatcher, Event
 
 logger = logging.getLogger(__name__)
 
+_HIGH_PRIORITY_KEYWORDS = {
+    "urgent", "important", "asap", "priority",
+    "action required", "critical", "immediate",
+}
+
 
 class EmailWatcher(BaseWatcher):
     """Watches an IMAP mailbox for new unread emails."""
@@ -61,6 +66,19 @@ class EmailWatcher(BaseWatcher):
             else:
                 decoded.append(data)
         return " ".join(decoded)
+
+    def _classify_priority(self, subject: str) -> str:
+        """Return 'high' if subject contains a high-priority keyword, else 'normal'."""
+        subject_lower = subject.lower()
+        if any(kw in subject_lower for kw in _HIGH_PRIORITY_KEYWORDS):
+            return "high"
+        return "normal"
+
+    def _suggest_actions(self, priority: str) -> str:
+        """Return suggested actions string based on priority."""
+        if priority == "high":
+            return "reply, escalate"
+        return "read, archive"
 
     def _extract_body(self, msg: email.message.Message) -> str:
         """Extract plain text body from email message."""
@@ -118,6 +136,7 @@ class EmailWatcher(BaseWatcher):
                     body = body[:5000] + "\n\n... (truncated)"
 
                 preview = body[:200].replace("\n", " ")
+                priority = self._classify_priority(subject)
 
                 event = Event(
                     source="email",
@@ -131,6 +150,8 @@ class EmailWatcher(BaseWatcher):
                         "date": date_str,
                         "preview": preview,
                         "uid": uid_str,
+                        "priority": priority,
+                        "suggested_actions": self._suggest_actions(priority),
                     },
                 )
                 events.append(event)

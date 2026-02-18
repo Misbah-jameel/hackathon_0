@@ -1,5 +1,6 @@
 """Tests for watcher event creation and serialization."""
 
+import json
 import sys
 from pathlib import Path
 
@@ -75,3 +76,131 @@ class TestBaseWatcher:
         events = w.poll()
         path = w.write_event(events[0])
         assert not path.exists()  # dry run should not create files
+
+
+class TestEmailWatcherMetadata:
+    """Tests for priority and suggested_actions fields added to EmailWatcher."""
+
+    def test_high_priority_subject_classified(self, tmp_path):
+        from email_watcher import EmailWatcher
+
+        w = EmailWatcher(config={}, vault_path=tmp_path / "vault", dry_run=True)
+        assert w._classify_priority("URGENT: Server is down") == "high"
+        assert w._classify_priority("action required: approve budget") == "high"
+        assert w._classify_priority("ASAP review needed") == "high"
+
+    def test_normal_priority_subject_classified(self, tmp_path):
+        from email_watcher import EmailWatcher
+
+        w = EmailWatcher(config={}, vault_path=tmp_path / "vault", dry_run=True)
+        assert w._classify_priority("Weekly newsletter") == "normal"
+        assert w._classify_priority("Meeting notes from yesterday") == "normal"
+
+    def test_suggested_actions_high_priority(self, tmp_path):
+        from email_watcher import EmailWatcher
+
+        w = EmailWatcher(config={}, vault_path=tmp_path / "vault", dry_run=True)
+        actions = w._suggest_actions("high")
+        assert "reply" in actions
+        assert "escalate" in actions
+
+    def test_suggested_actions_normal_priority(self, tmp_path):
+        from email_watcher import EmailWatcher
+
+        w = EmailWatcher(config={}, vault_path=tmp_path / "vault", dry_run=True)
+        actions = w._suggest_actions("normal")
+        assert "read" in actions
+        assert "archive" in actions
+
+
+class TestWhatsAppWatcher:
+    """Tests for WhatsAppWatcher keyword filtering and event metadata."""
+
+    def _write_msg(
+        self,
+        inbox: Path,
+        filename: str,
+        text: str,
+        chat: str = "Team",
+        sender: str = "Alice",
+    ):
+        data = {"chat": chat, "sender": sender, "text": text}
+        (inbox / filename).write_text(json.dumps(data), encoding="utf-8")
+
+    def test_keyword_match_creates_event(self, tmp_path):
+        from whatsapp_watcher import WhatsAppWatcher
+
+        inbox = tmp_path / "whatsapp_inbox"
+        inbox.mkdir()
+        vault = tmp_path / "vault"
+        self._write_msg(inbox, "msg001.json", "URGENT: server is down")
+
+        w = WhatsAppWatcher(
+            config={"inbox_path": str(inbox)}, vault_path=vault, dry_run=True
+        )
+        events = w.poll()
+        assert len(events) == 1
+        assert events[0].metadata["priority"] == "high"
+        assert "urgent" in events[0].metadata["keywords_detected"]
+
+    def test_no_keyword_no_event(self, tmp_path):
+        from whatsapp_watcher import WhatsAppWatcher
+
+        inbox = tmp_path / "whatsapp_inbox"
+        inbox.mkdir()
+        vault = tmp_path / "vault"
+        self._write_msg(inbox, "msg001.json", "Hey, how are you doing today?")
+
+        w = WhatsAppWatcher(
+            config={"inbox_path": str(inbox)}, vault_path=vault, dry_run=True
+        )
+        events = w.poll()
+        assert len(events) == 0
+
+    def test_dedup_same_file_not_reprocessed(self, tmp_path):
+        from whatsapp_watcher import WhatsAppWatcher
+
+        inbox = tmp_path / "whatsapp_inbox"
+        inbox.mkdir()
+        vault = tmp_path / "vault"
+        self._write_msg(inbox, "msg001.json", "urgent: payment needed")
+
+        w = WhatsAppWatcher(
+            config={"inbox_path": str(inbox)}, vault_path=vault, dry_run=True
+        )
+        first = w.poll()
+        second = w.poll()
+        assert len(first) == 1
+        assert len(second) == 0  # already in _seen_files
+
+    def test_metadata_fields_present(self, tmp_path):
+        from whatsapp_watcher import WhatsAppWatcher
+
+        inbox = tmp_path / "whatsapp_inbox"
+        inbox.mkdir()
+        vault = tmp_path / "vault"
+        self._write_msg(
+            inbox, "msg001.json", "invoice overdue", chat="Finance", sender="Bob"
+        )
+
+        w = WhatsAppWatcher(
+            config={"inbox_path": str(inbox)}, vault_path=vault, dry_run=True
+        )
+        events = w.poll()
+        assert len(events) == 1
+        meta = events[0].metadata
+        assert meta["chat"] == "Finance"
+        assert meta["sender"] == "Bob"
+        assert "suggested_actions" in meta
+        assert "keywords_detected" in meta
+        assert "invoice" in meta["keywords_detected"]
+
+    def test_missing_inbox_returns_empty(self, tmp_path):
+        from whatsapp_watcher import WhatsAppWatcher
+
+        w = WhatsAppWatcher(
+            config={"inbox_path": str(tmp_path / "nonexistent")},
+            vault_path=tmp_path / "vault",
+            dry_run=True,
+        )
+        assert w.poll() == []

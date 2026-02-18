@@ -11,6 +11,7 @@ Supports three LLM providers:
 import argparse
 import json
 import logging
+import re
 import sys
 import time
 import yaml
@@ -26,6 +27,9 @@ from tools.vault_tools import (
     write_decision,
     write_log_entry,
     update_frontmatter_status,
+    append_memory,
+    search_memory,
+    generate_vault_insights,
     VaultState,
 )
 from providers import create_provider
@@ -140,6 +144,32 @@ TOOLS = [
         },
     },
     {
+        "name": "update_memory",
+        "description": (
+            "Store a learned fact, preference, or contact in long-term memory. "
+            "Use this to remember information across cycles."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "enum": ["facts", "preferences", "contacts"],
+                    "description": "Memory category: facts, preferences, or contacts",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "The information to remember",
+                },
+                "source": {
+                    "type": "string",
+                    "description": "Where this info came from (e.g. event ID)",
+                },
+            },
+            "required": ["category", "content"],
+        },
+    },
+    {
         "name": "mark_event_processed",
         "description": "Mark an inbox event as processed after creating a task or decision for it.",
         "input_schema": {
@@ -151,6 +181,42 @@ TOOLS = [
         },
     },
 ]
+
+
+# ---------------------------------------------------------------------------
+# Semantic similarity helpers
+# ---------------------------------------------------------------------------
+
+def _jaccard_similarity(details_a: dict, details_b: dict) -> float:
+    """Jaccard similarity over word tokens extracted from action_detail values.
+
+    Tokenisation:
+      - Concatenate all string values from the dict.
+      - Lowercase, split on any character that is not alphanumeric / @ . _ + -.
+        This preserves email addresses as single tokens, making the recipient
+        identity a strong overlap signal without special-casing by field name.
+      - Discard tokens shorter than 2 characters (filters lone punctuation).
+
+    Returns a float in [0.0, 1.0].
+
+    Edge cases:
+      - Both-empty dicts → 1.0 (identical — but structurally caught upstream
+        before this is ever reached, so the value is a safe sentinel).
+      - One-empty, one-non-empty → 0.0 (nothing in common).
+    """
+    def _tokens(d: dict) -> set[str]:
+        text = " ".join(str(v) for v in d.values()).lower()
+        return {t for t in re.findall(r"[a-z0-9@._+-]+", text) if len(t) >= 2}
+
+    tokens_a = _tokens(details_a)
+    tokens_b = _tokens(details_b)
+
+    if not tokens_a and not tokens_b:
+        return 1.0
+    if not tokens_a or not tokens_b:
+        return 0.0
+
+    return len(tokens_a & tokens_b) / len(tokens_a | tokens_b)
 
 
 # ---------------------------------------------------------------------------
@@ -216,7 +282,31 @@ class Orchestrator:
         for name, mem in state.memory.items():
             body = mem.body.strip()
             if body:
-                parts.append(f"## Memory — {name}\n\n{body[:500]}")
+                parts.append(f"## Memory — {name}\n\n{body[:2000]}")
+
+        # Add insights summary if any exist
+        insights = generate_vault_insights(self.vault_path)
+        insight_lines: list[str] = []
+        if insights["conflicting_preferences"]:
+            for cp in insights["conflicting_preferences"]:
+                insight_lines.append(
+                    f"- CONFLICT: {cp['older'][:80]} vs {cp['newer'][:80]}"
+                )
+        if insights["unmatched_recipients"]:
+            insight_lines.append(
+                f"- Unknown contacts: {', '.join(insights['unmatched_recipients'])} "
+                f"(consider saving to memory/contacts)"
+            )
+        if insights["repeated_failures"]:
+            for rf in insights["repeated_failures"]:
+                insight_lines.append(
+                    f"- {rf['action_type']} has failed {rf['count']}x "
+                    f"({', '.join(rf['decision_ids'])})"
+                )
+        if insight_lines:
+            parts.append(
+                "## Insights (auto-generated)\n\n" + "\n".join(insight_lines)
+            )
 
         if not parts:
             return "No new events, tasks, or decisions require attention. The vault is idle."
@@ -278,6 +368,23 @@ class Orchestrator:
                 )
                 return "Logged"
 
+            if tool_name == "update_memory":
+                result = append_memory(
+                    self.vault_path,
+                    category=tool_input["category"],
+                    content=tool_input["content"],
+                    source=tool_input.get("source", ""),
+                )
+                if result.startswith("Already known"):
+                    write_log_entry(
+                        self.vault_path,
+                        f"Memory duplicate rejected ({tool_input['category']}): {tool_input['content'][:80]}",
+                        level="info",
+                    )
+                else:
+                    write_log_entry(self.vault_path, f"Memory updated: {tool_input['category']}")
+                return result
+
             if tool_name == "mark_event_processed":
                 event_id = tool_input["event_id"]
                 for event in state.inbox_events:
@@ -325,13 +432,244 @@ class Orchestrator:
                         details[key] = val
         return details
 
+    def _get_memory_context(self, action_type: str, action_details: dict, state: VaultState) -> str:
+        """Search memory for context relevant to the action being executed."""
+        context_parts: list[str] = []
+
+        # Always include preferences if any exist
+        prefs = state.memory.get("preferences")
+        if prefs and prefs.body.strip():
+            context_parts.append(f"Preferences: {prefs.body.strip()[:500]}")
+
+        if action_type == "send_email":
+            contacts = state.memory.get("contacts")
+            if contacts and contacts.body.strip():
+                # Search for recipient in contacts memory
+                recipient = action_details.get("to", action_details.get("recipient", ""))
+                if recipient:
+                    for line in contacts.body.split("\n"):
+                        if recipient.lower() in line.lower():
+                            context_parts.append(f"Contact match: {line.strip()}")
+
+        elif action_type == "create_calendar_event":
+            facts = state.memory.get("facts")
+            if facts and facts.body.strip():
+                schedule_keywords = ["meeting", "standup", "calendar", "schedule", "weekly", "daily"]
+                for line in facts.body.split("\n"):
+                    if any(kw in line.lower() for kw in schedule_keywords):
+                        context_parts.append(f"Schedule fact: {line.strip()}")
+
+        return " | ".join(context_parts) if context_parts else ""
+
+    def _check_repeated_failures(self, state: VaultState) -> None:
+        """Log warnings when the same action_type has multiple blocked decisions."""
+        failure_counts: dict[str, int] = {}
+        for dec in state.decisions:
+            if dec.status == "blocked":
+                action_type = dec.frontmatter.get("action_type", "unknown")
+                failure_counts[action_type] = failure_counts.get(action_type, 0) + 1
+
+        for action_type, count in failure_counts.items():
+            if count >= 2:
+                write_log_entry(
+                    self.vault_path,
+                    f"ALERT: {action_type} has failed {count} times — "
+                    f"check MCP server configuration or credentials",
+                    level="warning",
+                )
+
+    def _log_insights(self, state: VaultState) -> dict:
+        """Generate and log structured vault insights."""
+        insights = generate_vault_insights(self.vault_path)
+
+        parts: list[str] = []
+        if insights["pending_by_contact"]:
+            contacts = ", ".join(
+                f"{e['decisions'][0]['to']} ({len(e['decisions'])} pending)"
+                for e in insights["pending_by_contact"]
+            )
+            parts.append(f"Pending by contact: {contacts}")
+        if insights["unmatched_recipients"]:
+            parts.append(f"Unknown recipients: {', '.join(insights['unmatched_recipients'])}")
+        if insights["conflicting_preferences"]:
+            parts.append(f"{len(insights['conflicting_preferences'])} conflicting preference(s) detected")
+        if insights["repeated_failures"]:
+            fails = ", ".join(
+                f"{e['action_type']} ({e['count']}x)"
+                for e in insights["repeated_failures"]
+            )
+            parts.append(f"Repeated failures: {fails}")
+
+        if parts:
+            summary = " | ".join(parts)
+            write_log_entry(
+                self.vault_path,
+                f"INSIGHTS: {summary}",
+                level="info",
+            )
+        return insights
+
+    def _is_duplicate_decision(self, decision, state: VaultState) -> bool:
+        """Check if a completed decision with same action_type and key details exists.
+
+        Two-pass check per candidate (same action_type, status == completed):
+          Pass 1 — Structural: exact match on the normalised key=value signature.
+          Pass 2 — Semantic:   Jaccard similarity on action-detail value tokens
+                               meets or exceeds semantic_duplicate_threshold from
+                               safety_rules.yaml (default 0.6).
+
+        Structural always runs first; semantic is skipped when structural fires.
+        Threshold 1.0 effectively disables semantic detection.
+        """
+        action_type = decision.frontmatter.get("action_type", "")
+        if not action_type:
+            return False
+        details = self._extract_action_details(decision)
+        # Build a signature from action_type + key detail values
+        sig_parts = [action_type]
+        for key in sorted(details.keys()):
+            sig_parts.append(f"{key}={details[key]}")
+        signature = "|".join(sig_parts).lower()
+
+        semantic_threshold = float(
+            self.safety_rules.get("semantic_duplicate_threshold", 0.6)
+        )
+
+        for other in state.decisions:
+            if other.id == decision.id or other.status != "completed":
+                continue
+            other_type = other.frontmatter.get("action_type", "")
+            if other_type != action_type:
+                continue
+            other_details = self._extract_action_details(other)
+            other_parts = [other_type]
+            for key in sorted(other_details.keys()):
+                other_parts.append(f"{key}={other_details[key]}")
+            other_sig = "|".join(other_parts).lower()
+
+            # Pass 1 — structural
+            if signature == other_sig:
+                return True
+
+            # Pass 2 — semantic
+            if _jaccard_similarity(details, other_details) >= semantic_threshold:
+                return True
+
+        return False
+
+    def _is_auto_approved(self, decision) -> bool:
+        """Return True if this decision can execute without a human approval file.
+
+        Requires BOTH:
+          - frontmatter safety_level == "auto"
+          - action_type is in auto_approved_actions per safety_rules.yaml
+        """
+        if decision.frontmatter.get("safety_level") != "auto":
+            return False
+        action_type = decision.frontmatter.get("action_type", "")
+        auto_actions = set(self.safety_rules.get("auto_approved_actions", []))
+        return action_type in auto_actions
+
+    def _maybe_complete_task(self, task_id: str) -> str | None:
+        """Auto-complete a task when all of its related decisions have resolved.
+
+        Conditions (all must hold):
+        - task_id is non-empty and matches an active (pending/in_progress) task.
+        - At least one decision in the vault references this task.
+        - None of those decisions remain in pending or blocked state.
+
+        Returns the completion log message, or None if no action was taken.
+        """
+        if not task_id:
+            return None
+
+        # Fresh read — the decisions were just written in the current loop iteration.
+        current_state = read_vault_state(self.vault_path)
+
+        task = next((t for t in current_state.tasks if t.id == task_id), None)
+        if task is None or task.status not in ("pending", "in_progress"):
+            return None
+
+        related = [
+            d for d in current_state.decisions
+            if d.frontmatter.get("related_task") == task_id
+        ]
+        if not related:
+            return None  # No decisions yet — task was not driven to completion by this cycle.
+
+        if any(d.status in ("pending", "blocked") for d in related):
+            return None  # At least one decision still unresolved.
+
+        update_frontmatter_status(
+            task.path, "completed",
+            "Auto-completed: all related decisions resolved",
+        )
+        msg = f"AUTO-COMPLETED {task_id}: all {len(related)} related decision(s) resolved"
+        write_log_entry(self.vault_path, msg)
+        return msg
+
+    def _extract_and_save_memory(
+        self, decision, action_type: str, action_details: dict
+    ) -> None:
+        """Auto-extract and persist memory from a successfully executed decision.
+
+        - send_email              → saves recipient to memory/contacts
+                                    using format "email: <addr>" (≥20 chars for dedup)
+        - create_calendar_event   → saves a preference note when the event
+                                    looks recurring (recurrence field set, or
+                                    summary contains recurring keywords)
+        """
+        if action_type == "send_email":
+            recipient = action_details.get(
+                "to", action_details.get("recipient", "")
+            ).strip()
+            if not recipient:
+                return
+            # Prefix ensures the normalized string is ≥20 chars for dedup coverage.
+            content = f"email: {recipient}"
+            result = append_memory(
+                self.vault_path, "contacts", content, source=decision.id
+            )
+            write_log_entry(
+                self.vault_path,
+                f"Memory extraction ({decision.id}): contacts — {result[:120]}",
+            )
+
+        elif action_type == "create_calendar_event":
+            summary = action_details.get(
+                "summary", action_details.get("title", "")
+            ).strip()
+            if not summary:
+                return
+            recurrence = action_details.get("recurrence", "")
+            _recurring_kw = {
+                "weekly", "daily", "monthly", "standup", "scrum",
+                "sync", "every", "regular", "recurring",
+            }
+            is_recurring = bool(recurrence) or any(
+                kw in summary.lower() for kw in _recurring_kw
+            )
+            if not is_recurring:
+                return
+            start_time = action_details.get("start_time", "")
+            content = f"Recurring event: {summary}"
+            if start_time:
+                content += f" at {start_time}"
+            result = append_memory(
+                self.vault_path, "preferences", content, source=decision.id
+            )
+            write_log_entry(
+                self.vault_path,
+                f"Memory extraction ({decision.id}): preferences — {result[:120]}",
+            )
+
     def _execute_approved_decisions(self, state: VaultState) -> list[str]:
         results: list[str] = []
         approved_ids = state.approved_decision_ids
         blocked = set(self.safety_rules.get("blocked_actions", []))
 
         for decision in state.pending_decisions:
-            if decision.id not in approved_ids:
+            if decision.id not in approved_ids and not self._is_auto_approved(decision):
                 continue
 
             action_type = decision.frontmatter.get("action_type", "unknown")
@@ -344,13 +682,40 @@ class Orchestrator:
                 results.append(f"{decision.id}: BLOCKED")
                 continue
 
+            # Decision deduplication — skip if identical action already completed
+            if self._is_duplicate_decision(decision, state):
+                write_log_entry(
+                    self.vault_path,
+                    f"DUPLICATE SKIPPED: {decision.id} — identical {action_type} already completed",
+                    level="warning",
+                )
+                update_frontmatter_status(
+                    decision.path, "rejected",
+                    f"Duplicate of already-completed {action_type} decision",
+                )
+                results.append(f"{decision.id}: DUPLICATE SKIPPED")
+                task_msg = self._maybe_complete_task(
+                    decision.frontmatter.get("related_task", "")
+                )
+                if task_msg:
+                    results.append(task_msg)
+                continue
+
             write_log_entry(self.vault_path, f"Executing approved {decision.id}: {action_type}")
+
+            # Consult memory for relevant context
+            action_details = self._extract_action_details(decision)
+            memory_ctx = self._get_memory_context(action_type, action_details, state)
+            if memory_ctx:
+                write_log_entry(
+                    self.vault_path,
+                    f"Memory context for {decision.id}: {memory_ctx[:300]}",
+                )
 
             # Check if this action has an MCP server mapping
             mcp_mapping = self.ACTION_MCP_MAP.get(action_type)
             if mcp_mapping:
                 server_name, tool_name = mcp_mapping
-                action_details = self._extract_action_details(decision)
                 write_log_entry(
                     self.vault_path,
                     f"Calling MCP server '{server_name}' tool '{tool_name}' "
@@ -388,8 +753,21 @@ class Orchestrator:
                 )
                 msg = f"{decision.id}: Executed ({action_type})"
 
+            # Auto-extract memory from the just-completed decision.
+            self._extract_and_save_memory(decision, action_type, action_details)
+
+            task_msg = self._maybe_complete_task(
+                decision.frontmatter.get("related_task", "")
+            )
+            if task_msg:
+                results.append(task_msg)
             results.append(msg)
             write_log_entry(self.vault_path, msg)
+
+        # Check for repeated failure patterns after processing all decisions
+        if results:
+            updated_state = read_vault_state(self.vault_path)
+            self._check_repeated_failures(updated_state)
 
         return results
 
@@ -402,6 +780,9 @@ class Orchestrator:
         # SCAN
         write_log_entry(self.vault_path, "Phase: SCANNING")
         state = read_vault_state(self.vault_path)
+
+        # Generate insights from vault state + memory
+        self._log_insights(state)
 
         # ACT on approved decisions
         write_log_entry(self.vault_path, "Phase: ACTING on approvals")
@@ -444,7 +825,13 @@ class Orchestrator:
         for text in llm_result.text_responses:
             write_log_entry(self.vault_path, f"LLM: {text[:300]}")
 
-        actions_taken = list(approval_results) + llm_result.tool_calls_made
+        # Post-THINK: execute auto decisions created during THINKING.
+        # This pass runs exactly once — THINKING does not repeat after this.
+        write_log_entry(self.vault_path, "Phase: ACTING on post-think decisions")
+        post_think_state = read_vault_state(self.vault_path)
+        post_think_results = self._execute_approved_decisions(post_think_state)
+
+        actions_taken = list(approval_results) + llm_result.tool_calls_made + post_think_results
 
         elapsed = (datetime.now(timezone.utc) - cycle_start).total_seconds()
         write_log_entry(
