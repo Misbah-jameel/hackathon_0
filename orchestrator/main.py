@@ -885,6 +885,170 @@ def load_config(config_path: Path) -> dict:
     return {}
 
 
+def _run_demo(vault_path: Path, config: dict) -> None:
+    """Run a full Platinum pipeline demo cycle with pre-seeded fixtures."""
+    import time as _time
+
+    # Ensure vault dirs exist
+    for subdir in ("inbox", "tasks", "decisions", "approved", "logs", "memory"):
+        (vault_path / subdir).mkdir(parents=True, exist_ok=True)
+
+    # 1. Write a demo inbox event
+    now_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%S")
+    inbox_file = vault_path / "inbox" / f"{now_ts}_demo_event.md"
+    inbox_file.write_text(
+        f"""---
+id: "DEMO-EVT-001"
+type: inbox_event
+status: pending
+created: {datetime.now(timezone.utc).isoformat()}
+source: demo
+safety_level: auto
+tags: [demo]
+---
+
+# Analyze Q1 performance and send summary to manager@company.com
+
+Demo inbox event for the Platinum pipeline demonstration.
+""",
+        encoding="utf-8",
+    )
+
+    # 2. Write a pre-seeded auto summarize decision
+    dec_dir = vault_path / "decisions"
+    dec_dir.mkdir(parents=True, exist_ok=True)
+    dec_file = dec_dir / "DEC-DEMO-001_summarize-q1.md"
+    dec_file.write_text(
+        f"""---
+id: "DEC-DEMO-001"
+type: decision
+status: pending
+created: {datetime.now(timezone.utc).isoformat()}
+source: demo
+safety_level: auto
+related_task: ""
+action_type: summarize
+tags: [demo]
+---
+
+# DEC-DEMO-001: Summarize Q1 Performance
+
+## Summary
+Produce a Q1 summary for the manager.
+
+## Reasoning
+Demo decision — auto-approved for summarize action.
+
+## Proposed Action
+- **Type:** summarize
+""",
+        encoding="utf-8",
+    )
+
+    # 3. Write a pre-seeded send_email decision + approval file
+    dec_file2 = dec_dir / "DEC-DEMO-002_send-summary-email.md"
+    dec_file2.write_text(
+        f"""---
+id: "DEC-DEMO-002"
+type: decision
+status: pending
+created: {datetime.now(timezone.utc).isoformat()}
+source: demo
+safety_level: gated
+related_task: ""
+action_type: send_email
+tags: [demo]
+---
+
+# DEC-DEMO-002: Send Summary Email
+
+## Summary
+Send Q1 summary email to manager@company.com.
+
+## Reasoning
+Demo decision — pre-approved for demo mode.
+
+## Proposed Action
+- **Type:** send_email
+- **to:** manager@company.com
+- **subject:** Q1 Performance Summary
+""",
+        encoding="utf-8",
+    )
+
+    approved_dir = vault_path / "approved"
+    approved_dir.mkdir(parents=True, exist_ok=True)
+    (approved_dir / "APPROVED-DEC-DEMO-002.md").write_text(
+        "---\napproved: true\n---\n",
+        encoding="utf-8",
+    )
+
+    # 4. Instantiate MultiAgentOrchestrator with no-op MCP
+    from multi_agent import MultiAgentOrchestrator
+    from health_monitor import HealthMonitor
+    from scheduler import Scheduler
+
+    class _NoOpMCPRegistry:
+        def call(self, server: str, tool: str, args: dict) -> dict:
+            return {"result": f"[demo] {server}/{tool} called with {list(args.keys())}"}
+
+    safety_rules = {
+        "auto_approved_actions": ["summarize", "vault_write", "file_read"],
+        "blocked_actions": [],
+        "semantic_duplicate_threshold": 0.6,
+    }
+
+    health_monitor = HealthMonitor(vault_path)
+    scheduler = Scheduler(vault_path)
+
+    orchestrator = MultiAgentOrchestrator(
+        vault_path=vault_path,
+        safety_rules=safety_rules,
+        mcp_registry=_NoOpMCPRegistry(),
+        health_monitor=health_monitor,
+        scheduler=scheduler,
+    )
+
+    demo_start = _time.monotonic()
+    result = orchestrator.run_cycle()
+    demo_elapsed = _time.monotonic() - demo_start
+
+    hs = health_monitor.get_status()
+    scheduler_msgs = result.get("scheduler_messages", [])
+
+    agents = result.get("agents", {})
+    planner = agents.get("planner")
+    executor = agents.get("executor")
+    reviewer = agents.get("reviewer")
+
+    planner_summary = (
+        " | ".join(planner.messages[:3]) if planner and planner.messages else "No events processed"
+    )
+    executor_summary = (
+        " | ".join(executor.messages[:3]) if executor and executor.messages else "No decisions executed"
+    )
+    reviewer_summary = (
+        " | ".join(reviewer.messages[:3]) if reviewer and reviewer.messages else "No decisions reviewed"
+    )
+    scheduler_summary = (
+        " | ".join(scheduler_msgs) if scheduler_msgs else "No tasks due"
+    )
+
+    print("=== JARVIS — PLATINUM DEMO ===")
+    print(f"[Planner]   {planner_summary}")
+    print(f"[Executor]  {executor_summary}")
+    print(f"[Reviewer]  {reviewer_summary}")
+    print(
+        f"[Health]    Status: {hs.status} | "
+        f"Cycles: {hs.cycles_completed} | "
+        f"Elapsed: {demo_elapsed:.2f}s"
+    )
+    print(f"[Scheduler] {scheduler_summary}")
+    print("==============================")
+
+    health_monitor.close()
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="AI Employee Orchestrator",
@@ -906,6 +1070,14 @@ def main():
     parser.add_argument("--vault", type=str, default="./vault", help="Vault directory path")
     parser.add_argument("--config", type=str, default="./config/settings.yaml", help="Config path")
     parser.add_argument("--verbose", action="store_true", help="Debug logging")
+    parser.add_argument(
+        "--demo", action="store_true",
+        help="Run a Platinum pipeline demo cycle (no LLM, no real MCP, exits in < 5s)",
+    )
+    parser.add_argument(
+        "--platinum", action="store_true",
+        help="Use MultiAgentOrchestrator (Planner→Executor→Reviewer pipeline)",
+    )
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -918,6 +1090,51 @@ def main():
 
     for subdir in ("inbox", "tasks", "decisions", "approved", "logs", "memory"):
         (vault_path / subdir).mkdir(parents=True, exist_ok=True)
+
+    if args.demo:
+        _run_demo(vault_path, config)
+        return
+
+    if args.platinum:
+        from multi_agent import MultiAgentOrchestrator
+        from health_monitor import HealthMonitor
+        from scheduler import Scheduler
+        from mcp_client import MCPRegistry
+
+        safety_rules_path = vault_path.parent / "config" / "safety_rules.yaml"
+        safety_rules: dict = {}
+        if safety_rules_path.exists():
+            with open(safety_rules_path, encoding="utf-8") as f:
+                safety_rules = yaml.safe_load(f) or {}
+
+        mcp_registry = MCPRegistry(
+            config_path=vault_path.parent / "config" / "mcp_servers.json",
+            project_root=vault_path.parent,
+        )
+        health_monitor = HealthMonitor(vault_path)
+        scheduler = Scheduler(vault_path)
+        ma_orchestrator = MultiAgentOrchestrator(
+            vault_path=vault_path,
+            safety_rules=safety_rules,
+            mcp_registry=mcp_registry,
+            health_monitor=health_monitor,
+            scheduler=scheduler,
+        )
+
+        if args.once:
+            result = ma_orchestrator.run_cycle()
+            print(json.dumps(result, indent=2, default=str))
+        else:
+            interval = args.interval or config.get("orchestrator", {}).get("poll_interval_seconds", 30)
+            while True:
+                try:
+                    ma_orchestrator.run_cycle()
+                except KeyboardInterrupt:
+                    break
+                except Exception as exc:
+                    logger.exception("Platinum cycle error: %s", exc)
+                time.sleep(interval)
+        return
 
     orchestrator = Orchestrator(
         vault_path=vault_path,

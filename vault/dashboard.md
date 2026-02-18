@@ -11,7 +11,7 @@ tags: [dashboard, home]
 # Jarvis — AI Employee Dashboard
 
 > [!info] System Status
-> **Tier:** Silver | **Version:** 1.2.0 | **Watchers:** Clipboard, File, Email, Calendar | **Memory:** Active
+> **Tier:** Platinum | **Version:** 1.3.0 | **Watchers:** Clipboard, File, Email, Calendar | **Memory:** Active + SQLite | **Agents:** Planner, Executor, Reviewer
 
 ---
 
@@ -407,4 +407,56 @@ if (prefs && prefs.file && prefs.file.lists) {
 - **View constitution:** Open `CONSTITUTION.md`
 
 ---
-*Jarvis v1.2.0-silver | Memory-enhanced decisions | Watchers: clipboard, file, email, calendar | Dashboard auto-refreshes via Dataview*
+
+## Agent Status (Platinum)
+
+> [!info] Multi-agent pipeline: Planner → Executor → Reviewer runs each cycle.
+
+| Agent | Role | Status |
+|---|---|---|
+| Planner | Inbox → Tasks + Decisions | Auto (rule-based) |
+| Executor | Approved decisions → MCP | Auto + Gated |
+| Reviewer | Validate completed, flag errors | Auto |
+
+---
+
+## Health Monitor
+
+> [!abstract] Cycle metrics stored in `vault/.analytics.db` (SQLite, analytics-only).
+
+- **Check health:** Run `python orchestrator/main.py --demo` for a live status report.
+- **DB tables:** `cycle_metrics`, `agent_runs`
+- **Thresholds:** Error rate ≥ 20% → degraded; ≥ 50% → critical. Blocked decisions ≥ 5 → degraded; ≥ 10 → critical.
+
+---
+
+## Scheduler
+
+> [!tip] Add `schedule: daily` (or `hourly`, `weekly`, `cron:HH:MM`) to any task frontmatter to enable recurring triggers.
+
+```dataview
+TABLE WITHOUT ID
+  id AS "Task",
+  schedule AS "Schedule",
+  status AS "Status",
+  dateformat(date(created), "MMM dd, HH:mm") AS "Created"
+FROM "tasks"
+WHERE schedule
+SORT created DESC
+```
+
+---
+
+## Cycle Metrics (SQLite)
+
+> [!note] Metrics are written to `vault/.analytics.db` after every MultiAgent cycle.
+> Use a SQLite browser or `sqlite3 vault/.analytics.db "SELECT * FROM cycle_metrics ORDER BY id DESC LIMIT 10;"` to inspect.
+
+| Metric | Description |
+|---|---|
+| `cycle_metrics` | elapsed_seconds, decisions_executed, decisions_blocked, status |
+| `agent_runs` | agent_name, elapsed_seconds, tasks_processed, status |
+
+---
+
+*Jarvis v1.3.0-platinum | Multi-agent pipeline | SQLite analytics | Scheduler | Watchers: clipboard, file, email, calendar | Dashboard auto-refreshes via Dataview*

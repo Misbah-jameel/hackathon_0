@@ -37,3 +37,22 @@ vault/logs/*.md
 
 # Obsidian
 .obsidian/
+
+# SQLite analytics DB (runtime, not source)
+vault/.analytics.db
+vault/.scheduler_state.json
+
+# Demo/temp vaults created during testing
+vault_demo_test/
+vault_demo_tmp/
+
+# Claude Code memory (personal, not for repo)
+.claude/
+
+# React dashboard build output & deps
+dashboard/node_modules/
+dashboard/dist/
+dashboard/.env
+
+# Logs
+*.log

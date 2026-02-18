@@ -47,3 +47,22 @@ network:
     - "wikipedia.org"
     - "github.com"
     - "stackoverflow.com"
+
+platinum:
+  enabled: true
+  agents:
+    planner: true
+    executor: true
+    reviewer: true
+  scheduler:
+    enabled: true
+    state_file: "vault/.scheduler_state.json"
+  health_monitor:
+    enabled: true
+    db_path: "vault/.analytics.db"
+    alert_thresholds:
+      error_rate_pct: 20
+      blocked_decision_count: 5
+  memory_store:
+    enabled: true
+    db_path: "vault/.analytics.db"
